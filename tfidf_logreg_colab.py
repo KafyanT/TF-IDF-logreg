@@ -1,12 +1,12 @@
 # Colab script — запускать в Google Colab, не как обычный Python-скрипт.
-# pip install -q pyarrow
+# pip install -q pyarrow polars
 
 import gc
 import shutil
 import sys
 
 import numpy as np
-import pandas as pd
+import polars as pl
 from google.colab import drive
 from sklearn.feature_extraction.text import CountVectorizer, TfidfTransformer
 from sklearn.linear_model import LogisticRegression
@@ -26,19 +26,15 @@ if not __import__('os').path.exists(src):
 shutil.copy(src, '/content/tfidf_from_scratch.py')
 
 
-def load_parquet(path, columns):
-    return pd.read_parquet(path, columns=columns)
-
-
 train_cols = ['query_id', 'item_id', 'query_text', 'item_title', TARGET]
 test_cols  = ['query_id', 'item_id', 'query_text', 'item_title']
 
-train = load_parquet(f'{DRIVE}/train-dset.parquet', train_cols)
-test  = load_parquet(f'{DRIVE}/test-dset-small.parquet', test_cols)
+train = pl.scan_parquet(f'{DRIVE}/train-dset.parquet').select(train_cols).collect()
+test  = pl.scan_parquet(f'{DRIVE}/test-dset-small.parquet').select(test_cols).collect()
 
 print(f'train: {train.shape},  positive rate: {train[TARGET].mean():.4f}')
 print(f'test:  {test.shape}')
-train.head(3)
+print(train.head(3))
 
 
 sys.path.insert(0, '/content')
@@ -46,17 +42,16 @@ from tfidf_from_scratch import (
     preprocess_many, compute_tf, compute_df, compute_idf, compute_tfidf
 )
 
-def make_text(df):
-    return df['query_text'].fillna('') + ' ' + df['item_title'].fillna('')
+
+def make_text(df: pl.DataFrame) -> pl.Series:
+    return df['query_text'].fill_null('') + ' ' + df['item_title'].fill_null('')
+
 
 # Демо: TF-IDF с нуля на 5 объявлениях из train.
 # IDF считается по этим 5 документам (N=5) — только для иллюстрации формул,
 # цифры не сопоставимы с продакшн-моделью (N ≈ 7.8M).
-# Токенизатор: spacy-лемматизация или regex (tfidf_from_scratch.preprocess_many),
-# в отличие от CountVectorizer в основном пайплайне — результаты демо не
-# воспроизводят признаки модели.
-sample = train.sample(5, random_state=SEED)[['query_text', 'item_title', TARGET]]
-docs   = make_text(sample).tolist()
+sample = train.sample(5, seed=SEED).select(['query_text', 'item_title', TARGET])
+docs   = make_text(sample).to_list()
 
 tokenized = preprocess_many(docs)
 df_dict   = compute_df(tokenized)
@@ -67,7 +62,7 @@ for i, tokens in enumerate(tokenized):
     tf     = compute_tf(tokens)
     tfidf  = compute_tfidf(tf, idf_dict, len(tokenized))
     top5   = sorted(tfidf.items(), key=lambda x: x[1], reverse=True)[:5]
-    label  = int(sample[TARGET].iloc[i])
+    label  = int(sample[TARGET][i])
     print(f'[contact={label}] {docs[i][:70]}')
     print(f'  {top5}\n')
 
@@ -87,88 +82,97 @@ def build_tfidf(tr_texts, eval_texts, max_features=MAX_FEAT):
     return X_tr, X_eval
 
 
-def compute_ndcg(df, pred_col='pred', label_col=TARGET, k=10):
+def compute_ndcg(df: pl.DataFrame, pred_col: str = 'pred',
+                 label_col: str = TARGET, k: int = 10) -> float:
     """Средний NDCG@k по запросам с хотя бы одним позитивом.
 
     Реализация соответствует ndcg_at_k из основного ноутбука:
-    один tie-вектор rng.random(len(df)) для всего df до группировки.
+    один tie-вектор rng.random(df.height) для всего df до группировки.
     """
-    tie = np.random.default_rng(SEED).random(len(df))
-    df  = df.assign(_tie=tie)
+    tie = np.random.default_rng(SEED).random(df.height)
+    df  = df.with_columns(pl.Series('_tie', tie))
     scores = []
-    for _, grp in df.groupby('query_id', sort=False):
-        if grp[label_col].sum() == 0:
+    for _, grp in df.group_by('query_id'):
+        labels = grp[label_col].to_numpy()
+        if labels.sum() == 0:
             continue
-        idx    = np.lexsort((grp['_tie'].values, -grp[pred_col].values))[:k]
-        gains  = grp[label_col].values[idx].astype(float)
-        disc   = np.log2(np.arange(2, len(gains) + 2))
-        dcg    = (gains / disc).sum()
-        ideal  = np.sort(grp[label_col].values)[::-1][:k].astype(float)
-        idcg   = (ideal / np.log2(np.arange(2, len(ideal) + 2))).sum()
+        preds = grp[pred_col].to_numpy()
+        ties  = grp['_tie'].to_numpy()
+        idx   = np.lexsort((ties, -preds))[:k]
+        gains = labels[idx].astype(float)
+        disc  = np.log2(np.arange(2, len(gains) + 2))
+        dcg   = (gains / disc).sum()
+        ideal = np.sort(labels)[::-1][:k].astype(float)
+        idcg  = (ideal / np.log2(np.arange(2, len(ideal) + 2))).sum()
         if idcg > 0:
             scores.append(dcg / idcg)
     assert scores, 'нет запросов с позитивами в переданной выборке'
-    return np.mean(scores)
+    return float(np.mean(scores))
 
 
-# Назначение фолдов — точно как в основном ноутбуке:
+# Fold assignment — точно как в основном ноутбуке:
 # только запросы с хотя бы одним позитивом, отсортированные, тот же SEED.
-# Запросы без позитивов получают fold=NaN → попадают в каждый train-фолд,
-# но никогда не в validation (что соответствует df.filter(n_pos > 0) в основном ноутбуке).
-pos_query_ids = (train.groupby('query_id')[TARGET]
-                      .sum()
-                      .loc[lambda s: s > 0]
-                      .index)
-unique_q  = np.sort(pos_query_ids)
-fold_arr  = np.random.default_rng(SEED).integers(0, N_FOLDS, len(unique_q))
-fold_map  = dict(zip(unique_q, fold_arr))
-train['fold'] = train['query_id'].map(fold_map)
+# Запросы без позитивов получают fold=null → попадают в каждый train-фолд,
+# но никогда не в validation.
+pos_query_ids = (train
+    .group_by('query_id')
+    .agg(pl.col(TARGET).sum().alias('n_pos'))
+    .filter(pl.col('n_pos') > 0)
+    .select('query_id')
+    .sort('query_id'))
 
-train['pred'] = 0.0
+unique_q = pos_query_ids['query_id'].to_numpy()
+fold_arr = np.random.default_rng(SEED).integers(0, N_FOLDS, len(unique_q))
+
+fold_df = pl.DataFrame({'query_id': unique_q, 'fold': fold_arr.astype(np.int8)})
+train = train.with_row_index('_row').join(fold_df, on='query_id', how='left')
+
+preds_arr   = np.zeros(train.height, dtype=np.float64)
 fold_scores = []
 
 for fold in range(N_FOLDS):
-    tr_idx  = train.index[train['fold'] != fold]
-    val_idx = train.index[train['fold'] == fold]
-    tr, val = train.loc[tr_idx], train.loc[val_idx]
+    tr  = train.filter(pl.col('fold').is_null() | (pl.col('fold') != fold))
+    val = train.filter(pl.col('fold') == fold)
 
-    X_tr, X_val = build_tfidf(make_text(tr), make_text(val))
+    X_tr, X_val = build_tfidf(make_text(tr).to_list(), make_text(val).to_list())
 
     lr = LogisticRegression(C=1.0, max_iter=500, solver='saga', random_state=SEED)
-    lr.fit(X_tr, tr[TARGET].values)
-    assert lr.classes_[1] == 1, f'classes_={lr.classes_}'
+    lr.fit(X_tr, tr[TARGET].to_numpy())
+    assert len(lr.classes_) == 2 and lr.classes_[1] == 1, f'classes_={lr.classes_}'
 
-    train.loc[val_idx, 'pred'] = lr.predict_proba(X_val)[:, 1]
+    val_preds = lr.predict_proba(X_val)[:, 1]
+    preds_arr[val['_row'].to_numpy()] = val_preds
     del X_tr, X_val; gc.collect()
 
-    score = compute_ndcg(train.loc[val_idx])
+    val_df = val.with_columns(pl.Series('pred', val_preds))
+    score  = compute_ndcg(val_df)
     fold_scores.append(score)
     print(f'Fold {fold}: NDCG@10 = {score:.4f}')
 
 # OOF = compute_ndcg на полном train (не среднее фолдов, хотя обычно совпадают до 4 знаков)
-oof = compute_ndcg(train)
+train_with_pred = train.with_columns(pl.Series('pred', preds_arr))
+oof = compute_ndcg(train_with_pred)
 print(f'\nOOF NDCG@10 = {oof:.4f}  (mean folds = {np.mean(fold_scores):.4f} ± {np.std(fold_scores):.4f})')
 
 
-X_full, X_test = build_tfidf(make_text(train), make_text(test))
+X_full, X_test = build_tfidf(make_text(train).to_list(), make_text(test).to_list())
 
 lr = LogisticRegression(C=1.0, max_iter=500, solver='saga', random_state=SEED)
-lr.fit(X_full, train[TARGET].values)
-assert lr.classes_[1] == 1, f'classes_={lr.classes_}'
+lr.fit(X_full, train[TARGET].to_numpy())
+assert len(lr.classes_) == 2 and lr.classes_[1] == 1, f'classes_={lr.classes_}'
 
-test = test.copy()
-test['score'] = lr.predict_proba(X_test)[:, 1]
-
-solution = (
-    test.sort_values(['query_id', 'score'], ascending=[True, False])
-    [['query_id', 'item_id']]
-    .reset_index(drop=True)
+scores   = lr.predict_proba(X_test)[:, 1]
+solution = (test
+    .select(['query_id', 'item_id'])
+    .with_columns(pl.Series('score', scores))
+    .sort(['query_id', 'score'], descending=[False, True])
+    .select(['query_id', 'item_id'])
 )
 
-assert len(solution) == len(test), "часть строк test потеряна в solution"
-assert solution.duplicated(['query_id', 'item_id']).sum() == 0, "дублирующиеся пары (query_id, item_id) в solution"
+assert solution.height == test.height, 'часть строк test потеряна в solution'
+assert solution.is_duplicated().sum() == 0, 'дублирующиеся пары (query_id, item_id) в solution'
 
 out = f'{DRIVE}/solution_tfidf_logreg.csv'
-solution.to_csv(out, index=False)
-print(f'Сохранено: {out}  ({len(solution):,} строк)')
-solution.head()
+solution.write_csv(out)
+print(f'Сохранено: {out}  ({solution.height:,} строк)')
+print(solution.head())
