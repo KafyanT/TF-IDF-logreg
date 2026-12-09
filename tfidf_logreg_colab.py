@@ -160,6 +160,7 @@ X_full, X_test = build_tfidf(make_text(train).to_list(), make_text(test).to_list
 lr = LogisticRegression(C=1.0, max_iter=500, solver='saga', random_state=SEED)
 lr.fit(X_full, train[TARGET].to_numpy())
 assert len(lr.classes_) == 2 and lr.classes_[1] == 1, f'classes_={lr.classes_}'
+del X_full; gc.collect()
 
 scores   = lr.predict_proba(X_test)[:, 1]
 solution = (test
